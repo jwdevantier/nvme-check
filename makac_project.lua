@@ -14,7 +14,9 @@ return {
 			fetcher = "fetchgit",
 			with = {
 				url = "https://github.com/jwdevantier/makac.qemu",
-				rev = "47c670216db45b203e09b3f9b591ff413de9dc43",
+				-- first revision providing qemu:img's out.key, which
+				-- testlib/lib/arch.lua requires to key cached VM state
+				rev = "a22ea0adb0e2cf4e22669a85c3f718ddee792567",
 			},
 		},
 		nvmecheck = {
