@@ -7,8 +7,12 @@
 -- the boot disk placeholder `{{ disk }}`, a user-mode NIC with an ssh
 -- forward, and (for Q35) a few pre-created PCIe root ports to hotplug onto.
 --
--- Flow, per test: seed (build image + baseline; a no-op once it exists) ->
--- up (resume the baseline) -> test work -> down (clean QMP quit).
+-- Flow, per test: build image + ensure a cached state image -> copy that
+-- image into the VM's run dir -> resume the copy -> test work -> down (which
+-- deletes the copy). State images are immutable between seeds; guest writes
+-- never touch them. Their names include the image recipe and concrete
+-- machine type, so a rebuilt base image or a QEMU machine-version bump
+-- selects a new state image instead of resuming incompatible state.
 
 local images = require("./images")
 local config = require("./config")
@@ -22,7 +26,6 @@ local config = require("./config")
 ---@field vm_name string
 ---@field hostname string
 ---@field image_name string
----@field live_disk string
 ---@field snap_tag string
 ---@field instance_id_file string
 ---@field machine string
@@ -80,7 +83,6 @@ local DEF = {
 		vm_name = "nvme-amd64",
 		hostname = "nvme-amd64",
 		image_name = "nvme-amd64-base",
-		live_disk = ".makac/vm-images/nvme-amd64-live.qcow2",
 		snap_tag = "nvme-amd64-base",
 		instance_id_file = ".makac/vm-images/nvme-amd64_instance_id",
 		machine = "q35,accel=kvm,kernel-irqchip=split",
@@ -110,7 +112,6 @@ local DEF = {
 		vm_name = "nvme-s390x",
 		hostname = "nvme-s390x",
 		image_name = "nvme-s390x-base",
-		live_disk = ".makac/vm-images/nvme-s390x-live.qcow2",
 		snap_tag = "nvme-s390x-base",
 		instance_id_file = ".makac/vm-images/nvme-s390x_instance_id",
 		machine = "s390-ccw-virtio",
@@ -217,26 +218,175 @@ function M.raw_spec(a, name, size)
 	return images.raw(("nvme-%s-%s"):format(a.name, name), size)
 end
 
--- paths(a) -> absolute paths that must agree between seed and up.
+---@class StateImage
+---@field path string absolute path of the cached, seeded qcow2
+---@field marker string last-used marker for `path` (see "Last used" below)
+---@field machine string concrete machine type, e.g. pc-q35-11.2
+---@field snap_tag string
+
+-- The alias -> concrete machine mapping is structured QMP data, not parsed
+-- human-readable -machine help output. This is the name QEMU records in the
+-- vmstate configuration section and compares again on resume.
+local machine_cache = {}
+
+---@param a Arch
+---@return string
+local function resolved_machine(a)
+	local requested = a.machine:match("^([^,]+)")
+	local cache_key = a.qemu_bin .. "\0" .. requested
+	if machine_cache[cache_key] then return machine_cache[cache_key] end
+	local script = table.concat({
+		'{"execute":"qmp_capabilities"}',
+		'{"execute":"query-machines"}',
+		'{"execute":"quit"}',
+	}, "\n") .. "\n"
+	local r = makac.exec({ a.qemu_bin, "-M", "none", "-nodefaults",
+		"-display", "none", "-S", "-qmp", "stdio" }, { stdin = script, timeout_s = 10 })
+	assert(r.code == 0 and not r.timed_out,
+		("cannot resolve QEMU machine type %q with %s: %s"):format(
+			requested, a.qemu_bin, (r.stderr or ""):gsub("%s+$", "")))
+	for line in (r.stdout or ""):gmatch("[^\n]+") do
+		local ok, reply = pcall(makac.json.loads, line)
+		local machines = ok and type(reply) == "table" and reply["return"] or nil
+		if type(machines) == "table" then
+			local aliased = nil
+			for _, m in ipairs(machines) do
+				if m.name == requested then
+					machine_cache[cache_key] = requested -- already concrete
+					return requested
+				end
+				if m.alias == requested then aliased = m.name end
+			end
+			if aliased then
+				machine_cache[cache_key] = aliased
+				return aliased
+			end
+		end
+	end
+	error(("QEMU %s does not advertise machine type or alias %q"):format(
+		a.qemu_bin, requested), 0)
+end
+
+-- Each image recipe has one generation directory. The provisioned image and
+-- every saved state derived from it live together, so invalidation and future
+-- GC operate on one obvious directory rather than metadata scattered across
+-- individual state files.
+local function generation_dir(a, image_key)
+	assert(type(image_key) == "string" and image_key ~= "",
+		"qemu:img returned no out.key; update the makac.qemu package")
+	return ("%s/.makac/vm-images/%s/%s"):format(
+		tostring(makac.fs.cwd()), a.image_name, image_key:sub(1, 12))
+end
+
+-- state_image(a, image_key) describes the cached state layer without touching
+-- the filesystem. Port zero normalizes the ssh forwarding port: it is session
+-- wiring, not guest/device state, and must not fork the baseline identity.
 ---@param a Arch|ArchName
----@return { live_disk: string, image: string }
-function M.paths(a)
+---@param image_key string
+---@param concrete_machine? string tests may supply this to avoid probing QEMU
+---@return StateImage
+function M.state_image(a, image_key, concrete_machine)
 	a = resolve(a)
-	local root = tostring(makac.fs.cwd())
+	local machine = concrete_machine or resolved_machine(a)
+	local config = makac.sha256(table.concat(M.base_args(a, 0), "\0")):sub(1, 12)
+	local dir = generation_dir(a, image_key)
+	local name = ("%s--%s--%s.qcow2"):format(a.name, machine, config)
 	return {
-		live_disk = root .. "/" .. a.live_disk,
-		image = makac.data_dir .. "/qemu/img/" .. a.image_name .. "/image",
+		path = ("%s/states/%s"):format(dir, name),
+		marker = ("%s/last-used/%s"):format(dir, name),
+		machine = machine,
+		snap_tag = a.snap_tag,
 	}
 end
 
----@param a Arch
----@param live_disk_abs string
+-- Last used: a state image is written once (at seed time) and only read after
+-- that, so its own mtime means "seeded at" and never "used at" — and a
+-- directory's mtime is bumped by adding children. An empty marker file per
+-- state, touched when a session is copied from it, carries the real last-use
+-- time instead. Only `gc` reads markers.
+
+---@param state StateImage
 ---@return boolean
-local function has_baseline(a, live_disk_abs)
-	if makac.fs.stat(live_disk_abs) == nil then return false end
+local function has_baseline(state)
+	if makac.fs.stat(state.path) == nil then return false end
 	-- qemu-img by name, resolved on PATH (same as the qemu:img builder)
-	local r = makac.exec({ "qemu-img", "snapshot", "-l", live_disk_abs })
-	return r.code == 0 and (r.stdout or ""):find(a.snap_tag, 1, true) ~= nil
+	local r = makac.exec({ "qemu-img", "snapshot", "-l", state.path })
+	return r.code == 0 and (r.stdout or ""):find(state.snap_tag, 1, true) ~= nil
+end
+
+---@param vm_name string
+---@return string
+local function session_path(vm_name)
+	return makac.data_dir .. "/qemu/" .. vm_name .. "/disk.qcow2"
+end
+
+-- Copy via a temporary file + atomic rename, using CoW/reflink where the
+-- filesystem supports it. Used both to publish a provisioned image and to
+-- create a disposable session from a saved-state image.
+local function copy_file(source, destination)
+	makac.fs.mkdir_p(destination:match("^(.*)/[^/]*$"))
+	local tmp = destination .. ".tmp"
+	os.remove(tmp)
+	local r = makac.exec({ "cp", "--reflink=auto", "--sparse=always", "--",
+		source, tmp }, { timeout_s = 120 })
+	if r.code ~= 0 then
+		os.remove(tmp)
+		error(("copying %s failed: %s"):format(source,
+			(r.stderr or ""):gsub("%s+$", "")), 0)
+	end
+	assert(os.rename(tmp, destination))
+end
+
+---@param state StateImage
+local function touch_marker(state)
+	local dir = state.marker:match("^(.*)/[^/]*$")
+	makac.fs.mkdir_p(dir)
+	makac.fs.open_dir(dir):touch(state.marker:match("[^/]+$"))
+end
+
+-- marker_for(state_path): the marker belonging to a state image path.
+---@param state_path string
+---@return string?
+local function marker_for(state_path)
+	local dir, name = state_path:match("^(.*)/states/([^/]+)$")
+	return dir and (dir .. "/last-used/" .. name) or nil
+end
+
+-- last_used_ns(state_path): the marker's mtime, or the state's own mtime for
+-- state seeded before markers existed (which is then its seed time).
+---@param state_path string
+---@return integer
+local function last_used_ns(state_path)
+	local marker = marker_for(state_path)
+	local st = marker and makac.fs.stat(marker) or nil
+	if st then return st.mtime_ns end
+	st = makac.fs.stat(state_path)
+	return st and st.mtime_ns or 0
+end
+
+-- live_vms(): names of running VMs. `gc` refuses to run while any exists: a
+-- live session reads its state image, and that image its backing file.
+local function live_vms()
+	local out = {}
+	local qemu_dir = makac.data_dir .. "/qemu"
+	for _, ent in ipairs(makac.fs.listdir(qemu_dir) or {}) do
+		if ent.is_dir then
+			local pid_text = makac.fs.read_file(qemu_dir .. "/" .. ent.name .. "/pid")
+			local pid = pid_text and tonumber(pid_text:match("^%s*(%d+)"))
+			if pid and makac.pid_alive(pid) then out[#out + 1] = ent.name end
+		end
+	end
+	return out
+end
+
+-- A plain overlay cannot carry the parent's internal snapshot into -loadvm:
+-- QEMU looks for the snapshot in the writable top device. Copy the seeded
+-- image instead of making an overlay on it.
+local function copy_session(state, vm_name)
+	local path = session_path(vm_name)
+	copy_file(state.path, path)
+	touch_marker(state)
+	return { backing = state.path, path = path }
 end
 
 -- vm_with(a, disk, extra?) -> the `qemu:vm`/`qemu:loadvm` with-table.
@@ -276,19 +426,9 @@ local function session(vm)
 	}
 end
 
--- seed(a) -> { backing, path }: build the base image (cached) and ensure the
--- persistent live disk carries the baseline snapshot. Idempotent; refuses
--- while the VM runs.
----@param a Arch|ArchName
----@return Disk
-function M.seed(a)
-	a = resolve(a)
-	-- live disks, snapshots and instance-id files live under .makac/vm-images/ (gitignored)
-	makac.fs.mkdir_p(".makac/vm-images")
-	local p = step { name = "probe " .. a.vm_name, uses = "qemu:probe", with = { vm = a.vm_name } }
-	assert(not p.out.alive,
-		("%s is running; run its down first"):format(a.vm_name))
-
+---@param a Arch
+---@return StepResult
+local function build_image(a)
 	-- image builds (download + cloud-init) can take minutes; point the user at
 	-- the live output when it is not already being streamed.
 	local img_state_dir = makac.data_dir .. "/qemu/img/" .. a.image_name
@@ -298,55 +438,198 @@ function M.seed(a)
 		print("[nvmecheck]   stream it:  MAKAC_IMG_VERBOSE=1 makac run ...")
 		print(("[nvmecheck]   or follow:  tail -f %s/serial.log"):format(img_state_dir))
 	end
-
-	local img = step { name = "image " .. a.image_name, uses = "qemu:img", with = M.image(a) }
-	local disk = { backing = img.out.path, path = M.paths(a).live_disk }
-
-	if has_baseline(a, disk.path) then
-		print(("baseline %q already in %s — no-op"):format(a.snap_tag, a.live_disk))
-		return disk
-	end
-
-	print("seeding " .. a.live_disk .. " (persistent overlay + baseline snapshot)")
-	local vm = step { name = "boot " .. a.vm_name .. " (seed)", uses = "qemu:vm",
-		with = M.vm_with(a, disk) }
-	local save = step { name = "savevm " .. a.snap_tag, uses = "qemu:savevm",
-		with = { vm = vm.out.handle, tag = a.snap_tag } }
-	assert(save.err == nil, "baseline savevm: " .. tostring(save.err))
-	step { name = "stop " .. a.vm_name .. " (seeded)", uses = "qemu:vm",
-		with = { vm = a.vm_name, state = "stopped", guest_shutdown = false } }
-	return disk
+	return step { name = "image " .. a.image_name, uses = "qemu:img", with = M.image(a) }
 end
 
--- up(a, extra?) -> { vm = handle, target, pid }: resume the baseline. On an
--- already-running VM this is a no-op that still returns the handle/target
--- (qemu:loadvm `state = "started"`). `extra.ssh_port` / `extra.args` let a
--- test (or a second VM) diverge from the defaults.
+-- Publish the provisioned image under its recipe key. State images reference
+-- this immutable copy, never qemu:img's working image, which later builds may
+-- replace in place.
+local function publish_image(a, img)
+	local dir = generation_dir(a, img.out.key)
+	local provisioned = dir .. "/provisioned.qcow2"
+	if makac.fs.stat(provisioned) == nil then
+		copy_file(img.out.path, provisioned)
+	end
+	local metadata = dir .. "/metadata.json"
+	if makac.fs.stat(metadata) == nil then
+		local version = makac.exec({ a.qemu_bin, "--version" }, { timeout_s = 10 })
+		makac.fs.write_file(metadata, makac.json.dumps({
+			image_name = a.image_name,
+			image_key = img.out.key,
+			created_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+			qemu = {
+				binary = a.qemu_bin,
+				version = (version.stdout or ""):match("^[^\n]+") or "unknown",
+			},
+		}) .. "\n", { atomic = true })
+	end
+	return provisioned
+end
+
+-- Seed an immutable saved-state image from the published provisioned image.
+---@param a Arch
+---@param provisioned string
+---@param state StateImage
+local function seed(a, provisioned, state)
+	local p = step { name = "probe " .. a.vm_name, uses = "qemu:probe", with = { vm = a.vm_name } }
+	assert(not p.out.alive, ("%s is running; run its down first"):format(a.vm_name))
+	print(("[nvmecheck] seeding %s"):format(state.path))
+	local disk = { backing = provisioned, path = state.path }
+	local vm = step { name = "boot " .. a.vm_name .. " (seed)", uses = "qemu:vm",
+		with = M.vm_with(a, disk) }
+	local ok, err = pcall(step, { name = "savevm " .. a.snap_tag, uses = "qemu:savevm",
+		with = { vm = vm.out.handle, tag = a.snap_tag } })
+	pcall(step, { name = "stop " .. a.vm_name .. " (seeded)", uses = "qemu:vm",
+		with = { vm = a.vm_name, state = "stopped", guest_shutdown = false } })
+	if not ok then error(err, 0) end
+end
+
+-- seed(a): build/publish the provisioned image and ensure its matching saved
+-- state exists. Returns the state descriptor, not a writable session disk.
+---@param a Arch|ArchName
+---@return StateImage
+function M.seed(a)
+	a = resolve(a)
+	local img = build_image(a)
+	local provisioned = publish_image(a, img)
+	local state = M.state_image(a, img.out.key)
+	if not has_baseline(state) then seed(a, provisioned, state) end
+	return state
+end
+
+-- up(a, extra?) resumes a disposable copy of the cached state image. On an
+-- already-running VM this remains a no-op. extra.vm and extra.ssh_port allow
+-- another VM to share the same immutable state image safely.
 ---@param a Arch|ArchName
 ---@param extra? table<string, any>
 ---@return Session
 function M.up(a, extra)
 	a = resolve(a)
-	local p = step { name = "probe " .. a.vm_name, uses = "qemu:probe", with = { vm = a.vm_name } }
+	extra = extra or {}
+	local vm_name = extra.vm or a.vm_name
+	local p = step { name = "probe " .. vm_name, uses = "qemu:probe", with = { vm = vm_name } }
 	local disk
 	if p.out.alive then
-		local img = step { name = "image " .. a.image_name, uses = "qemu:img", with = M.image(a) }
-		disk = { backing = img.out.path, path = M.paths(a).live_disk }
+		-- Do not rebuild an image underneath a running VM. Reuse the state
+		-- image identity recorded in its invocation instead.
+		local invocation_path = makac.data_dir .. "/qemu/" .. vm_name .. "/invocation"
+		local invocation = makac.fs.read_file(invocation_path)
+		local backing = invocation and invocation:match("\n# overlay backing: ([^\n]+)") or nil
+		assert(backing, ("%s is running but %s records no state-image backing"):
+			format(vm_name, invocation_path))
+		disk = { backing = backing, path = session_path(vm_name) }
 	else
-		disk = M.seed(a)
+		local img = build_image(a)
+		local provisioned = publish_image(a, img)
+		local state = M.state_image(a, img.out.key)
+		if not has_baseline(state) then seed(a, provisioned, state) end
+		disk = copy_session(state, vm_name)
 	end
-	local vm = step { name = "resume " .. a.vm_name, uses = "qemu:loadvm",
-		with = M.vm_with(a, disk, merge({ snapshot = a.snap_tag, state = "started" }, extra or {})) }
+	local vm = step { name = "resume " .. vm_name, uses = "qemu:loadvm",
+		with = M.vm_with(a, disk, merge({ snapshot = a.snap_tag, state = "started" }, extra)) }
 	return session(vm)
 end
 
--- down(a): stop with a clean QMP quit (no guest powerdown handshake — the
--- snapshot is reloaded on every up anyway).
+-- down(a): stop with a clean QMP quit. qemu:vm removes the run directory,
+-- including this session's disposable disk copy; the cached state image is
+-- outside the run directory and is not touched.
 ---@param a Arch|ArchName
 function M.down(a)
 	a = resolve(a)
 	step { name = "stop " .. a.vm_name, uses = "qemu:vm",
 		with = { vm = a.vm_name, state = "stopped", guest_shutdown = false } }
+end
+
+-- gc(opts): delete cached state not used within `retain_days` (default 7),
+-- then any generation directory left without state. "Last used" is the marker
+-- mtime written by copy_session, so this is age-since-use, not age-since-seed.
+-- Nothing here builds anything: gc works offline, from markers and stat alone.
+-- Refuses while any VM runs, because a session's backing chain is live state.
+---@param opts? { retain_days?: integer, dry_run?: boolean, quiet?: boolean }
+---@return { states: integer, generations: integer, bytes: integer }
+function M.gc(opts)
+	opts = opts or {}
+	local days = opts.retain_days or 7
+	local dry = opts.dry_run == true
+	local live = live_vms()
+	if #live > 0 then
+		local names = {}
+		for _, vm in ipairs(live) do names[#names + 1] = vm end
+		error(("cannot gc while %s is running; stop it first"):format(table.concat(names, ", ")), 0)
+	end
+
+	local cutoff_ns = os.time() * 1e9 - days * 86400 * 1e9
+	local root = tostring(makac.fs.cwd()) .. "/.makac/vm-images"
+	local freed, states, generations = 0, 0, 0
+
+	---@param path string
+	local function remove_state(path)
+		local size = (makac.fs.stat(path) or {}).size or 0
+		if not opts.quiet then
+			print(("%s %s (%.0f MiB)"):format(dry and "would remove" or "removed",
+				path, size / 1048576))
+		end
+		if not dry then
+			os.remove(path)
+			local marker = marker_for(path)
+			if marker then os.remove(marker) end
+		end
+		states = states + 1
+		freed = freed + size
+	end
+
+	for _, image in ipairs(makac.fs.listdir(root) or {}) do
+		local image_dir = root .. "/" .. image.name
+		if image.is_dir then
+			for _, gen in ipairs(makac.fs.listdir(image_dir) or {}) do
+				local gen_dir = image_dir .. "/" .. gen.name
+				local states_dir = gen_dir .. "/states"
+				if gen.is_dir then
+					for _, ent in ipairs(makac.fs.listdir(states_dir) or {}) do
+						local path = states_dir .. "/" .. ent.name
+						if not ent.is_dir and ent.name:match("%.qcow2$")
+							and last_used_ns(path) < cutoff_ns then
+							remove_state(path)
+						end
+					end
+
+					-- Orphaned markers would otherwise accumulate forever.
+					local marker_dir = gen_dir .. "/last-used"
+					for _, ent in ipairs(makac.fs.listdir(marker_dir) or {}) do
+						local marker = marker_dir .. "/" .. ent.name
+						if not ent.is_dir and makac.fs.stat(states_dir .. "/" .. ent.name) == nil
+							and ((makac.fs.stat(marker) or {}).mtime_ns or 0) < cutoff_ns then
+							if not dry then os.remove(marker) end
+						end
+					end
+
+					-- A generation is kept while it still holds state. Once empty, its
+					-- provisioned image is dead weight unless it is itself recent.
+					local remaining = 0
+					for _, ent in ipairs(makac.fs.listdir(states_dir) or {}) do
+						if not ent.is_dir and ent.name:match("%.qcow2$") then remaining = remaining + 1 end
+					end
+					local pst = makac.fs.stat(gen_dir .. "/provisioned.qcow2")
+					if remaining == 0 and pst and pst.mtime_ns < cutoff_ns then
+						if not opts.quiet then
+							print(("%s %s (%.0f MiB, unused generation)"):format(
+								dry and "would remove" or "removed", gen_dir, pst.size / 1048576))
+						end
+						if not dry then makac.fs.open_dir(image_dir):remove(gen.name) end
+						generations = generations + 1
+						freed = freed + pst.size
+					end
+				end
+			end
+		end
+	end
+
+	if not opts.quiet then
+		print(("%s %d state image(s) and %d generation(s), %.1f MiB; retaining %d day(s) of use")
+			:format(dry and "would reclaim" or "reclaimed", states, generations,
+				freed / 1048576, days))
+	end
+	return { states = states, generations = generations, bytes = freed }
 end
 
 return M

@@ -17,8 +17,8 @@ completions.
 
 For one test-case:
 
-1. The architecture's live disk is resumed from its base snapshot
-   (`guest.boot`).
+1. A disposable copy of the architecture's saved-state image is resumed from
+   its base snapshot (`guest.boot`).
 2. An NVMe controller is hot-plugged with the declared device parameters,
    backed by a fresh raw disk under `.makac/vm-images/`.
 3. The controller is bound to `vfio-pci` in the guest.
@@ -28,8 +28,11 @@ For one test-case:
 
 The first run per architecture is slow: it downloads a cloud-init-enabled
 base image and boots it once to apply one-time customization, then snapshots
-the running VM. Every test after that resumes from that snapshot — an
-accelerated VM resumes in seconds — and gets a fresh copy of its raw disk.
+the running VM into an immutable saved-state image. Every test after that
+resumes a disposable copy of that snapshot — an accelerated VM resumes in
+seconds — and gets a fresh copy of its raw disk. Changing the base-image
+inputs or the resolved QEMU machine type automatically creates a new saved
+state instead of attempting an incompatible resume.
 
 To follow the image build while it runs, set `MAKAC_IMG_VERBOSE=1` or tail
 the serial log:

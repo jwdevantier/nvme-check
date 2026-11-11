@@ -84,13 +84,12 @@ s390x.
 
 `--where` takes a boolean expression over tags, in the style of pytest's `-m`:
 
-| Expression | Selects test-cases that … |
-|---|---|
-| `aer` | carry the tag `aer` |
-| `fast and arch=s390x` | carry both |
-| `aer or feature` | carry either |
-| `not slow` | do not carry `slow` |
-| `(aer or feature) and not slow` | parentheses group; `not` binds tightest, then `and`, then `or` |
+- `aer` — test-cases carrying the tag `aer`.
+- `fast and arch=s390x` — carrying both.
+- `aer or feature` — carrying either.
+- `not slow` — not carrying `slow`.
+- `(aer or feature) and not slow` — parentheses group; `not` binds tightest,
+  then `and`, then `or`.
 
 Identifiers are case-sensitive and may contain letters, digits, `_`, `-`,
 `.` — and, because parameter tags and test-case names contain them, `=`, `[`,
@@ -113,20 +112,47 @@ invalid tag expression: expected a tag or '(' but the expression ended here
 `./nvme-check.lua --help` prints the same list at the terminal; positional
 selection is covered in [Selecting test-cases](#selecting-test-cases).
 
-| Option | Meaning |
-|---|---|
-| `-c`, `--config FILE` | Per-machine config file (see [Configuration](configuration.md)). |
-| `-w`, `--where EXPR` | Boolean tag expression, described above. |
-| `-l`, `--list` | Print one line per selected test-case (`suite:name[params]` and its tags); run nothing. |
-| `-h`, `--help` | Usage text. |
+- `-c`, `--config FILE` — per-machine config file (see
+  [Configuration](configuration.md)).
+- `-w`, `--where EXPR` — boolean tag expression, described above.
+- `-l`, `--list` — print one line per selected test-case
+  (`suite:name[params]` and its tags); run nothing.
+- `gc` — reclaim cached VM state; see
+  [Reclaiming cached VM state](#reclaiming-cached-vm-state-gc).
+- `-h`, `--help` — usage text.
 
 The config file is `-c` if given, else `$NVME_CONFIG`, else the conventional
 `config.user.lua` in the project root.
 
+## Reclaiming cached VM state (`gc`)
+
+Every architecture keeps a saved VM state — a snapshot of a booted guest, so
+tests resume in seconds instead of booting. Each one is several hundred MiB,
+and a state is cached per base-image generation, QEMU machine type and VM
+configuration, so old ones are worth reclaiming.
+
+```sh
+./nvme-check.lua gc                      # delete state unused for 7 days
+./nvme-check.lua gc --retain-days 30     # keep a month of use
+./nvme-check.lua gc --dry-run            # print the plan, delete nothing
+```
+
+- `--retain-days N` — keep state used within the last N days (default 7).
+- `--dry-run` — show what would be deleted.
+- `-h`, `--help` — `gc` usage.
+
+Anything deleted is rebuilt on the next run that needs it, so `gc` costs time,
+never correctness. It boots nothing, needs no QEMU and no config file, refuses
+to run while a VM is alive, and cannot be combined with a suite or selection
+flag.
+
+`gc` is how superseded base-image generations get reclaimed, along with the
+machine types and VM parameter values you no longer run. See
+[Architecture](architecture.md#reclaiming-state) for the on-disk layout.
+
 ## Exit codes
 
-| Code | Meaning |
-|---|---|
-| 0 | Everything selected passed (or `--list` succeeded). |
-| 1 | A test failed, or a usage error (unknown suite, unknown test, unknown flag, missing flag value). |
-| 2 | Malformed `--where` expression. |
+- `0` — everything selected passed (or `--list` / `gc` succeeded).
+- `1` — a test failed, or a usage error (unknown suite, unknown test, unknown
+  flag, missing flag value).
+- `2` — malformed `--where` expression.

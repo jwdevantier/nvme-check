@@ -176,28 +176,20 @@ function M.context(arch_name, session)
 		return bdf
 	end
 
-	-- Rare multi-VM case: a second VM on the SAME arch baseline. A full copy
-	-- is used because -loadvm only looks in the top device, so an overlay
-	-- would not see the snapshot. Distinct ssh port avoids the forward clash.
+	-- Rare multi-VM case: another VM on the SAME arch baseline. arch.up uses
+	-- the same immutable-state + disposable-copy path as the primary VM;
+	-- distinct VM names and ssh ports avoid run-dir and forwarding clashes.
 	function ctx.spawn(opts)
 		opts = opts or {}
 		local n = #spawned + 1
 		local name = opts.name or (a.vm_name .. "-b" .. n)
 		local port = opts.ssh_port or (a.ssh_port + n)
-		local paths = archlib.paths(a)
-		local disk = (".makac/vm-images/nvme-%s-spawn%d.qcow2"):format(a.name, n)
-		assert(makac.exec({ "cp", "-f", paths.live_disk, disk }).code == 0,
-			"copying live disk for " .. name)
-		local vm = step {
-			name = "spawn " .. name,
-			uses = "qemu:loadvm",
-			with = archlib.vm_with(a, { backing = paths.image, path = disk }, {
-				vm = name, snapshot = a.snap_tag, state = "started", ssh_port = port,
-				wait_ssh = { timeout_s = 600, interval_s = 3 },
-			}),
-		}
-		assert(vm.err == nil, tostring(vm.err))
-		local sp = { name = name, vm = vm.out.handle, target = vm.out.target, pid = vm.out.pid, disk = disk }
+		local session = archlib.up(a, {
+			vm = name, ssh_port = port,
+			wait_ssh = { timeout_s = 600, interval_s = 3 },
+		})
+		local sp = { name = name, vm = session.vm, target = session.target,
+			pid = session.pid, disk = session.disk.path }
 		spawned[#spawned + 1] = sp
 		return sp
 	end

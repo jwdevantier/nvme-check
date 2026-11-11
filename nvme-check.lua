@@ -19,6 +19,7 @@
 -- Usage:
 --   ./nvme-check.lua [--help]
 --   ./nvme-check.lua [suite...] [-c file] [-w expr] [-l]
+--   ./nvme-check.lua gc [--retain-days N] [--dry-run]
 --
 --   suite               one or more suites (default: all of tests/*)
 --   -c, --config file   per-machine config file (default: config.user.lua;
@@ -26,6 +27,10 @@
 --   -w, --where expr    boolean tag expression, pytest -m style
 --   -l, --list          list the selected test-cases, run nothing
 --   -h, --help          this text
+--
+--   gc                  delete cached VM state not used recently (a command,
+--                       not a selector; never boots anything, never needs
+--                       QEMU) -- see `gc --help`
 --
 -- Examples:
 --   ./nvme-check.lua
@@ -42,6 +47,7 @@ local config = require("pkgs/nvmecheck/config")
 
 local USAGE = [=[
 usage: nvme-check.lua [SUITE...] [-c FILE] [-w EXPR] [-l]
+       nvme-check.lua gc [--retain-days N] [--dry-run]
        nvme-check.lua --help
 
   A suite is a directory under tests/. A selector names a suite
@@ -71,9 +77,48 @@ usage: nvme-check.lua [SUITE...] [-c FILE] [-w EXPR] [-l]
   -l, --list        print the selected test-cases and tags; run nothing
   -h, --help        this text
 
+  gc deletes cached VM state images that have not been used for N days
+  (default 7). A state is regenerated on the next run that needs it, so a
+  deletion costs one slow boot, never correctness. Requires that no VM is
+  running. Deleting the state a current run needs is harmless, just slower.
+
   documentation: https://jwdevantier.github.io/nvme-check/
                  see "Selecting tests" in the user guide for -w syntax
 ]=]
+
+-- `gc` is a command, not a selector, and it needs neither a config file nor
+-- any suite. Handle it first so a suite can never be mistaken for it.
+if arg[1] == "gc" then
+	local retain_days, dry_run = 7, false
+	local i = 2
+	while i <= #arg do
+		local flag, inline = arg[i]:match("^(%-%-[%a%-]+)=?(.*)$")
+		assert(flag, ("gc: unexpected argument %q"):format(arg[i]))
+		if inline == "" then inline = nil end
+		local function value()
+			if inline == nil then i = i + 1; inline = arg[i] end
+			assert(inline, flag .. " requires a value")
+			return inline
+		end
+		if flag == "--retain-days" then
+			retain_days = tonumber(value())
+			assert(retain_days and retain_days > 0 and retain_days % 1 == 0,
+				"--retain-days must be a positive whole number of days")
+		elseif flag == "--dry-run" then
+			dry_run = true
+		elseif flag == "-h" or flag == "--help" then
+			io.write("usage: nvme-check.lua gc [--retain-days N] [--dry-run]\n\n"
+				.. "  --retain-days N  keep state used within N days (default 7)\n"
+				.. "  --dry-run        print what would be deleted; delete nothing\n")
+			os.exit(0)
+		else
+			error(("gc: unknown flag %q"):format(arg[i]), 0)
+		end
+		i = i + 1
+	end
+	require("pkgs/nvmecheck/arch").gc({ retain_days = retain_days, dry_run = dry_run })
+	os.exit(0)
+end
 
 -- --- tiny arg parser ------------------------------------------------------
 
