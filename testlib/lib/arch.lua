@@ -15,7 +15,7 @@
 -- selects a new state image instead of resuming incompatible state.
 
 local images = require("./images")
-local config = require("./config")
+local config = require("pkgs/nvmecheck/config")
 
 ---@alias ArchName "amd64"|"s390x"
 
@@ -78,7 +78,6 @@ end
 local DEF = {
 	amd64 = {
 		name = "amd64",
-		qemu_bin = qemu_bin("amd64"),
 		ssh_port = 2301,
 		vm_name = "nvme-amd64",
 		hostname = "nvme-amd64",
@@ -107,7 +106,6 @@ local DEF = {
 	},
 	s390x = {
 		name = "s390x",
-		qemu_bin = qemu_bin("s390x"),
 		ssh_port = 2302,
 		vm_name = "nvme-s390x",
 		hostname = "nvme-s390x",
@@ -140,8 +138,10 @@ M.names = { "amd64", "s390x" }
 ---@param name ArchName
 ---@return Arch
 function M.get(name)
-	local a = assert(DEF[name], ("unknown arch %q (have: %s)"):format(tostring(name),
+	local def = assert(DEF[name], ("unknown arch %q (have: %s)"):format(tostring(name),
 		table.concat(M.names, ", ")))
+	local a = merge(def)
+	a.qemu_bin = qemu_bin(name)
 	if not a.qemu_bin then
 		error(("qemu.%s.bin is not set; set it in config.user.lua (see config.user.sample.lua)")
 			:format(name), 0)

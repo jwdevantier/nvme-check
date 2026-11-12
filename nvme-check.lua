@@ -41,8 +41,8 @@
 --   ./nvme-check.lua -c ci.lua --where "(aer or feature) and arch=amd64"
 --   ./nvme-check.lua tp4176 -w aer --list
 
--- the config module is required first and -c/--config applied before anything
--- else loads: the config file is what config.get() answers from later on.
+-- Apply -c/--config before any configuration is read. Package users share
+-- this canonical module, and arch QEMU paths are resolved lazily.
 local config = require("pkgs/nvmecheck/config")
 
 local USAGE = [=[

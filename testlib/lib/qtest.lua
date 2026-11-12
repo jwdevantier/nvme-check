@@ -23,7 +23,7 @@
 -- case that does not declare it is an error.
 
 local zigtest = require("./zigtest")
-local config = require("./config")
+local config = require("pkgs/nvmecheck/config")
 
 local M = {}
 

@@ -20,7 +20,7 @@
 
 local M = {}
 
-local config = require("./config")
+local config = require("pkgs/nvmecheck/config")
 
 -- qqmgr's fixed test password hash; the ssh key is the user's id_ed25519.
 M.ROOT_PASSWORD_HASH =

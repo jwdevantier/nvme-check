@@ -22,7 +22,7 @@ local loaded = false
 local cfg = nil ---@type table?
 
 -- set_path(p) — nvme-check.lua's -c/--config; must run before anything
--- reads the configuration (i.e. before requiring the arch matrix).
+-- reads the configuration. The arch matrix resolves QEMU paths lazily.
 ---@param p string
 function M.set_path(p)
 	assert(not loaded, "config.set_path: configuration already loaded")

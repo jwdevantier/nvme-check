@@ -4,7 +4,7 @@
 --
 -- This owns the build.zig interface (`-Dprogram=...`); workflows never see it.
 
-local config = require("./config")
+local config = require("pkgs/nvmecheck/config")
 
 local M = {}
 

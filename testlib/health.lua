@@ -42,7 +42,7 @@ return function(health, pkg_name)
 			"copy config.user.sample.lua to config.user.lua and set qemu.<arch>.bin")
 	end
 
-	-- archlib evaluates the QEMU paths at load; a malformed config raises there
+	-- arch.get evaluates QEMU paths on demand; a malformed config raises there
 	local arch_ok, archlib_or_err = pcall(require, pkg_name .. "/arch")
 	local archlib = arch_ok and archlib_or_err or nil
 
