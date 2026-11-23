@@ -29,7 +29,7 @@ pub const PageBuf = struct {
 pub fn pageBuffer(len: usize) !PageBuf {
     const mem = try std.posix.mmap(
         null,
-        len,
+        std.mem.alignForward(usize, len, page_size),
         .{ .READ = true, .WRITE = true },
         .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
         -1,
@@ -61,7 +61,8 @@ pub const AdminResult = struct {
 /// `nvme.status(result.cqe)`.
 pub fn admin(ctrl: *vfn.Ctrl, cmd: *vfn.Cmd, data: ?*anyopaque, len: usize) AdminResult {
     var cqe: vfn.Cqe = std.mem.zeroes(vfn.Cqe);
-    const ret = vfn.admin(ctrl, cmd, data, len, &cqe);
+    const map_len = std.mem.alignForward(usize, len, page_size);
+    const ret = vfn.admin(ctrl, cmd, data, map_len, &cqe);
     return .{ .cqe = cqe, .ok = ret == 0 };
 }
 
