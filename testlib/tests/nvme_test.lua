@@ -134,7 +134,7 @@ do
 
 	local ns = entry(plan, "ns")
 	report(ns.driver == "nvme-ns" and ns.id == "nvme0-ns", "ns entry is nvme-ns/nvme0-ns")
-	report(ns.args.bus == "nvme0-subsys", "ns sits on the subsystem bus")
+	report(ns.args.bus == "nvme0", "ns sits on the ctrl bus")
 	report(ns.args.nsid == 2, "ns nsid override wins", tostring(ns.args.nsid))
 	report(ns.args.drive == "nvme0-bdev", "ns takes the drive")
 end
@@ -181,7 +181,7 @@ do
 		{ bus = "rp0", addr = "0.0" })
 	report(#cmds == 4, "subsys/ns render three device_adds plus the blockdev", tostring(#cmds))
 	report(cmds[3].arguments.bus == "rp0", "attach lands on the ctrl only")
-	report(cmds[4].arguments.bus == "nvme0-subsys", "ns keeps its own bus",
+	report(cmds[4].arguments.bus == "nvme0", "ns keeps its own bus",
 		tostring(cmds[4].arguments.bus))
 	report(cmds[4].arguments.addr == nil, "ns gets no attach address")
 end

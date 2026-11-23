@@ -25,7 +25,10 @@
 --   ns            extra nvme-ns params (merged last, wins); PRESENCE means an
 --                 explicit namespace. When nil and `drive` is set, the drive is
 --                 attached to the CTRL instead (implicit nsid 1) so the stack
---                 stays hotpluggable.
+--                 stays hotpluggable. An explicit nvme-ns is parented on the
+--                 CTRL's nvme-bus (`bus` = the ctrl id, the device's default),
+--                 not on the subsystem's; NvmeNamespace realize reparents it to
+--                 the subsystem bus afterwards (hw/nvme/test/ns.c).
 --   ns_id         default id.."-ns"
 --   nsid          default 1
 --
@@ -200,7 +203,12 @@ function M.plan(spec)
 	if has_ns then
 		local ns = {
 			id = spec.ns_id or (id .. "-ns"),
-			bus = subsys_id or id,
+			-- The namespace is added on the CONTROLLER's nvme-bus (its
+			-- default bus, named after the ctrl id); realize then reparents it
+			-- to the subsystem bus. Naming the subsys here fails with
+			-- "Bus '<subsys-id>' not found": the subsys bus is not reachable
+			-- from the qdev bus tree.
+			bus = id,
 			nsid = spec.nsid or 1,
 		}
 		if drive_node then ns.drive = drive_node end
