@@ -31,10 +31,16 @@
 --                 the subsystem bus afterwards (hw/nvme/test/ns.c).
 --   ns_id         default id.."-ns"
 --   nsid          default 1
+--   cold          true = render the entire stack on QEMU's command line and
+--                 only bind it after boot; false/nil = ordinary QMP hotplug
 --
 -- Only "nvme" has separate subsystem/namespace objects. Every other device
 -- owns a single implicit nsid-1 namespace fed by `drive`, so `subsys`/`ns` on
 -- such a spec is an error rather than a silently ignored key.
+--
+-- A device that cannot be hotplugged (nvme-subsys: "can not be hotplugged on
+-- this machine") uses `cold = true`: the qemu-vfio driver renders this same
+-- plan with cold_args before boot and skips QMP device_add for the stack.
 --
 -- `attach` (from the arch) fixes WHERE the controller lands, e.g.
 -- { bus = "rp0", addr = "0.0" } for amd64 Q35, {} for s390 zPCI. It is merged
@@ -67,6 +73,7 @@
 ---@field ns? table<string, any>   nvme only: presence means an explicit namespace
 ---@field ns_id? string             nvme only, default "<id>-ns"
 ---@field nsid? integer             nvme only, default 1
+---@field cold? boolean             cold-plug the complete stack before boot
 
 -- What a driver accepts for one device key (`with.nvme`, `with.vnvme`,
 -- `with.<custom>`): one controller, a list of controllers, or a function that
@@ -175,6 +182,9 @@ function M.plan(spec)
 				args.cache = spec.drive_cache or { direct = true }
 			end
 		end
+		-- A cold blockdev participates in the driver's loadvm snapshot check.
+		-- Keep its writes temporary; qemu-vfio already uses a fresh disk copy.
+		if spec.cold and args.snapshot == nil then args.snapshot = "on" end
 		plan[#plan + 1] = { kind = "blockdev", id = drive_node, args = args }
 	end
 
@@ -183,8 +193,12 @@ function M.plan(spec)
 		subsys_id = spec.subsys_id or (id .. "-subsys")
 		plan[#plan + 1] = {
 			kind = "subsys", id = subsys_id, driver = "nvme-subsys",
-			args = spec.subsys == true and {} or spec.subsys,
+			args = merge({ id = subsys_id }, spec.subsys == true and {} or spec.subsys),
 		}
+	else
+		-- A later controller may join an already planned subsystem without
+		-- creating a duplicate nvme-subsys object.
+		subsys_id = spec.subsys_id
 	end
 
 	local has_ns = spec.ns ~= nil
@@ -264,8 +278,24 @@ function M.cold_args(spec, attach)
 	local out = {}
 	for _, d in ipairs(plan) do
 		if d.kind == "blockdev" then
-			out[#out + 1] = "-blockdev"
-			out[#out + 1] = serialize(d.args)
+			if d.args.snapshot then
+				-- -blockdev has no snapshot option. A loadvm-based caller marks
+				-- cold disks with snapshot=on; render those as an if=none drive,
+				-- whose id is equally valid for nvme/nvme-ns drive=<node>.
+				assert(type(d.args.file) == "table" and d.args.file.filename,
+					"nvme: cold snapshot drives need a simple file-backed blockdev")
+				out[#out + 1] = "-drive"
+				out[#out + 1] = serialize({
+					id = d.id,
+					file = d.args.file.filename,
+					format = d.args.driver,
+					["if"] = "none",
+					snapshot = "on",
+				})
+			else
+				out[#out + 1] = "-blockdev"
+				out[#out + 1] = serialize(d.args)
+			end
 		else
 			local args = render_args(d)
 			if d.kind == "ctrl" then args = merge(args, attach or {}) end

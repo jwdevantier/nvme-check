@@ -127,6 +127,7 @@ do
 	local subsys = entry(plan, "subsys")
 	report(subsys.driver == "nvme-subsys" and subsys.id == "nvme0-subsys",
 		"subsys entry is nvme-subsys/nvme0-subsys")
+	report(subsys.args.id == "nvme0-subsys", "subsys id is rendered with its properties")
 
 	local ctrl = entry(plan, "ctrl")
 	report(ctrl.args.subsys == "nvme0-subsys", "ctrl joins the subsystem")
@@ -199,6 +200,35 @@ do
 	report(argv[4] == "addr=0.0,bus=rp0,drive=vnvme0-bdev,driver=vnvme,"
 		.. "id=vnvme0,serial=vnvme0",
 		"device args serialize the same way", argv[4])
+end
+
+do
+	local argv = nvme.cold_args({
+		cold = true,
+		drive = "/tmp/fdp.img",
+		subsys = { fdp = "on" },
+		ns = {},
+	}, { bus = "rp0", addr = "0.0" })
+	report(#argv == 8, "cold FDP stack is drive + subsys + ctrl + ns", tostring(#argv))
+	report(argv[1] == "-drive" and argv[2] == "file=/tmp/fdp.img,format=raw,"
+		.. "id=nvme0-bdev,if=none,snapshot=on",
+		"cold loadvm drive uses the snapshot-capable -drive form", tostring(argv[2]))
+	report(argv[3] == "-device" and argv[4] == "driver=nvme-subsys,fdp=on,id=nvme0-subsys",
+		"cold subsystem carries its id and FDP property", tostring(argv[4]))
+	report(argv[5] == "-device" and argv[6]:find("subsys=nvme0-subsys", 1, true) ~= nil,
+		"cold controller references the rendered subsystem", tostring(argv[6]))
+	report(argv[7] == "-device" and argv[8]:find("driver=nvme-ns", 1, true) ~= nil,
+		"cold explicit namespace is present", tostring(argv[8]))
+end
+
+do
+	local plan = nvme.plan({ device = "nvme", id = "nvme1", subsys = false,
+		subsys_id = "nvme0-subsys" })
+	report(#plan == 1 and plan[1].kind == "ctrl",
+		"existing-subsys attachment adds only the controller")
+	report(plan[1].args.subsys == "nvme0-subsys",
+		"existing-subsys attachment preserves the subsystem reference",
+		tostring(plan[1].args.subsys))
 end
 
 -- --- teardown -----------------------------------------------------------------

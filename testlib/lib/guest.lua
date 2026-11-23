@@ -61,6 +61,20 @@ local nvmelib = require("./nvme")
 
 local M = {}
 
+-- Materialize a fresh per-run raw image without requiring a booted VM. The
+-- qemu-vfio driver uses this for cold-plugged devices, whose backing paths
+-- must be known while QEMU's command line is being constructed.
+function M.raw_image(arch_name, name, size)
+	local a = archlib.get(arch_name)
+	local spec = archlib.raw_spec(a, name, size)
+	local img = step { name = "raw " .. spec.name, uses = "qemu:img", with = spec }
+	local dest = (".makac/vm-images/nvme-%s-%s.img"):format(a.name, name)
+	makac.fs.mkdir_p(".makac/vm-images")
+	assert(makac.exec({ "cp", "-f", img.out.path, dest }).code == 0,
+		"copying raw backing " .. spec.name)
+	return dest
+end
+
 ---@param arch_name ArchName
 ---@param session Session
 ---@return GuestCtx
@@ -122,13 +136,7 @@ function M.context(arch_name, session)
 
 	-- fresh copy of a manifest-cached raw image (so tests don't share a disk)
 	function ctx.raw(name, size)
-		local spec = archlib.raw_spec(a, name, size)
-		local img = step { name = "raw " .. spec.name, uses = "qemu:img", with = spec }
-		local dest = (".makac/vm-images/nvme-%s-%s.img"):format(a.name, name)
-		makac.fs.mkdir_p(".makac/vm-images")
-		assert(makac.exec({ "cp", "-f", img.out.path, dest }).code == 0,
-			"copying raw backing " .. spec.name)
-		return dest
+		return M.raw_image(arch_name, name, size)
 	end
 
 	function ctx.add_nvme(spec, attach)

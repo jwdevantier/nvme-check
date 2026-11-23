@@ -499,7 +499,10 @@ end
 
 -- up(a, extra?) resumes a disposable copy of the cached state image. On an
 -- already-running VM this remains a no-op. extra.vm and extra.ssh_port allow
--- another VM to share the same immutable state image safely.
+-- another VM to share the same immutable state image safely. Set
+-- extra.fresh_boot for command-line devices that cannot participate in
+-- loadvm: it boots the provisioned image normally instead of restoring its
+-- internal snapshot.
 ---@param a Arch|ArchName
 ---@param extra? table<string, any>
 ---@return Session
@@ -523,10 +526,20 @@ function M.up(a, extra)
 		local provisioned = publish_image(a, img)
 		local state = M.state_image(a, img.out.key)
 		if not has_baseline(state) then seed(a, provisioned, state) end
-		disk = copy_session(state, vm_name)
+		if extra.fresh_boot then
+			-- qemu:vm creates a fresh overlay over the provisioned image. There
+			-- is deliberately no internal snapshot for the new command-line
+			-- devices to join.
+			disk = { backing = provisioned, path = session_path(vm_name) }
+		else
+			disk = copy_session(state, vm_name)
+		end
 	end
-	local vm = step { name = "resume " .. vm_name, uses = "qemu:loadvm",
-		with = M.vm_with(a, disk, merge({ snapshot = a.snap_tag, state = "started" }, extra)) }
+	local uses = extra.fresh_boot and "qemu:vm" or "qemu:loadvm"
+	local with = M.vm_with(a, disk, merge({ snapshot = a.snap_tag, state = "started" }, extra))
+	if extra.fresh_boot then with.snapshot = nil end
+	with.fresh_boot = nil
+	local vm = step { name = "resume " .. vm_name, uses = uses, with = with }
 	return session(vm)
 end
 

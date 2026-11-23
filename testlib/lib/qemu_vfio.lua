@@ -31,6 +31,12 @@
 -- is allowed — a custom QEMU build only needs its own `with.<name>`; an
 -- unknown name is QEMU's to reject at device-add time.
 --
+-- `with.machine_args` appends raw argv for suite-specific machine setup. A
+-- device spec may instead set `cold = true`; the driver then renders its full
+-- nvme.lua plan (blockdev, subsystem, controller, and explicit namespaces)
+-- onto the command line before boot, binds the resulting controller to VFIO,
+-- and passes its BDF to the program exactly as for ordinary hotplug specs.
+--
 -- Every device key takes the same type — one spec, a list of specs, or a
 -- function(ctx, with) that adds/binds its own devices and returns BDFs — but
 -- not the same spec *keys*: nvme.lua rejects `subsys`/`ns` for devices that own
@@ -41,6 +47,7 @@
 ---@field program string
 ---@field nvme? DeviceSetup device spec for `dev = "nvme"` (the default)
 ---@field vnvme? DeviceSetup device spec for `dev = "vnvme"`
+---@field machine_args? string[] raw QEMU argv words added to the machine args
 ---@field pre_test? fun(ctx: GuestCtx, with: QemuVfioWith)
 ---@field post_test? fun(ctx: GuestCtx, with: QemuVfioWith, result: QemuVfioResult)
 ---@field params table<string, string>
@@ -63,6 +70,7 @@
 
 local archlib = require("./arch")
 local guestlib = require("./guest")
+local nvmelib = require("./nvme")
 
 local M = {}
 
@@ -177,7 +185,9 @@ local function apply_devices(ctx, planned)
   -- Add every stack first: if one fails, no earlier controller has been taken
   -- from nvme.ko yet. The kernel still names them nvme0, nvme1, ... in add
   -- order, which is what `index` records.
-  for _, d in ipairs(planned) do ctx.add_nvme(d.spec) end
+  for _, d in ipairs(planned) do
+    if not d.spec.cold then ctx.add_nvme(d.spec) end
+  end
   for _, d in ipairs(planned) do d.bdf = ctx.bind_vfio("nvme" .. d.index) end
   return planned
 end
@@ -189,7 +199,7 @@ end
 ---@param with QemuVfioWith
 ---@param dev string QEMU device type (the `with` key naming the spec)
 ---@return ResolvedDevice[]
-local function setup_devices(ctx, with, dev)
+local function setup_devices(ctx, with, dev, planned)
   if type(with[dev]) == "function" then
     local base = with.name or with.program or "test"
     local done = {}
@@ -198,7 +208,7 @@ local function setup_devices(ctx, with, dev)
     end
     return done
   end
-  return apply_devices(ctx, plan_devices(ctx, with, dev))
+  return apply_devices(ctx, planned or plan_devices(ctx, with, dev))
 end
 
 -- bdfs_of(devices) -> string[]  (the program's NVME_BDF/NVME_BDFS view)
@@ -253,6 +263,55 @@ end
 
 -- --- the action -----------------------------------------------------------
 
+-- boot_extra(with, arch) -> the guest.boot `extra` table, or nil.
+--
+-- `with.machine_args` words are appended to the arch's base machine args, so
+-- the VM is started (and the state snapshot resumed) with those devices
+-- already present. `-loadvm` restores the snapshot's devices by name; an extra
+-- device that has no vmstate simply keeps its reset state.
+---@param with QemuVfioWith
+---@param arch string
+---@return table?
+local function boot_extra(with, arch, cold_words)
+  local words = with.machine_args
+  if words == nil and (cold_words == nil or cold_words[1] == nil) then return nil end
+  if words ~= nil then
+    assert(type(words) == "table" and words[1] ~= nil,
+      "nvmecheck:qemu-vfio: 'with.machine_args' must be a non-empty argv list")
+  end
+  local a = archlib.get(arch)
+  local args = archlib.base_args(a, a.ssh_port)
+  for _, w in ipairs(words or {}) do
+    assert(type(w) == "string",
+      "nvmecheck:qemu-vfio: 'with.machine_args' entries must be strings")
+    args[#args + 1] = w
+  end
+  for _, w in ipairs(cold_words or {}) do args[#args + 1] = w end
+  -- Additional cold block devices cannot join the baseline's internal
+  -- loadvm snapshot. Boot the same provisioned image normally instead.
+  if cold_words ~= nil and cold_words[1] ~= nil then
+    return { args = args, fresh_boot = true }
+  end
+  return { args = args }
+end
+
+-- Render specs marked `cold = true` into QEMU argv before the VM boots. Their
+-- raw images have already been materialized by plan_devices. The same attach
+-- table as the hotplug path fixes the controller's PCI address and therefore
+-- its later nvme<index>/VFIO name.
+local function cold_device_args(planned, arch)
+  local a = archlib.get(arch)
+  local words = {}
+  for _, d in ipairs(planned) do
+    if d.spec.cold then
+      for _, w in ipairs(nvmelib.cold_args(d.spec, archlib.nvme_attach(a, d.index))) do
+        words[#words + 1] = w
+      end
+    end
+  end
+  return words
+end
+
 -- run(with) -> { err } | { changed = true, out = result }
 -- post_test and ctx.down() are finallys: they run even when setup/the
 -- program failed. Raises become { err } at the boundary.
@@ -284,8 +343,20 @@ function M.run(with)
   local result = { bdfs = {}, devices = {} } ---@type QemuVfioResult
 
   local ok, err = pcall(function()
-    ctx = guestlib.boot(arch)
-    local devices = setup_devices(ctx, with, dev)
+    local planned = nil
+    local cold_words = {}
+    if type(with[dev]) ~= "function" then
+      -- Only raw-image creation is needed before boot; use the same helper as
+      -- GuestCtx.raw without constructing a guest session prematurely.
+      local preflight = { raw = function(name, size)
+        return guestlib.raw_image(arch, name, size)
+      end }
+      planned = plan_devices(preflight, with, dev)
+      cold_words = cold_device_args(planned, arch)
+    end
+
+    ctx = guestlib.boot(arch, boot_extra(with, arch, cold_words))
+    local devices = setup_devices(ctx, with, dev, planned)
     result.dev = dev
     result.devices = devices
     result.bdfs = bdfs_of(devices)

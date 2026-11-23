@@ -82,6 +82,7 @@ language; a statically linked C binary would work the same way.
 | `program` | string (required) | Zig test root, relative to `tests/<suite>/` |
 | `nvme` | spec, spec[], or `fun(ctx, with): string[]` | device setup for `dev = "nvme"` (see below) |
 | `vnvme` | same type — one spec, a list, or a function | device setup for `dev = "vnvme"` |
+| `machine_args` | string[] | raw QEMU argv appended to the machine args, for devices QMP cannot hotplug |
 | `pre_test` | `fun(ctx, with)` | after devices are added and bound, before the program runs |
 | `post_test` | `fun(ctx, with, result)` | always runs (finally), even on failure — collect artifacts, clean up |
 
@@ -94,6 +95,35 @@ device-add time.
 Same *type* for every device, not the same spec *keys*: what a spec may
 contain follows the device. `subsys`/`ns` exist only on `nvme` — a device with
 one implicit namespace rejects them instead of ignoring them.
+
+The namespace of an explicit-namespace spec attaches to the **controller's**
+nvme-bus (the spec's `ns.bus` defaults to the ctrl id, never the subsys id);
+`nvme-ns` realize then reparents it to the subsystem bus.
+
+### Devices that cannot be hotplugged
+
+`device_add` is how every other device gets in, but some cannot be added to a
+running machine — `nvme-subsys` is one (“can not be hotplugged on this
+machine”), and anything FDP-related needs one. Declare those on the command
+line the VM's state image is resumed with:
+
+```lua
+with = {
+  program = "programs/write.zig",
+  -- appended verbatim to the arch's base machine args
+  machine_args = {
+    "-device", "nvme-subsys,id=fdp-subsys,nqn=fdp-subsys,fdp=on,fdp.nruh=4",
+  },
+  -- the controller joins it by id; fdp.ruhs is a namespace property
+  nvme = { drive = "64M", ctrl = { subsys = "fdp-subsys" },
+           ns = { ["fdp.ruhs"] = "0" } },
+}
+```
+
+Keep `machine_args` to devices with no vmstate (a subsystem qualifies): the
+driver starts the VM with them and *then* loads the state snapshot. The
+controller and namespace still go through QMP (`ctx.add_nvme`), so they are
+bound to vfio-pci the same way as anywhere else.
 
 ### Choosing the device
 
