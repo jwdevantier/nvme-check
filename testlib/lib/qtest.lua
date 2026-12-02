@@ -24,6 +24,7 @@
 
 local zigtest = require("./zigtest")
 local config = require("pkgs/nvmecheck/config")
+local instrument = require("./instrument")
 
 local M = {}
 
@@ -40,6 +41,11 @@ function M.run(with)
 		return { err = ("qemu.%s.bin is not set; set it in config.user.lua"):format(arch) }
 	end
 
+	-- Instrumentation is opt-in and probed before anything is built or started:
+	-- a binary without a requested capability refuses this case (and therefore
+	-- the run) rather than silently producing no data.
+	if instrument.enabled() then instrument.require_capabilities(qemu, arch) end
+
 	local built = zigtest.build({
 		arch = arch, -- selection row only; binary target is the host
 		host = true,
@@ -55,8 +61,43 @@ function M.run(with)
 		or "pc"
 	local res = makac.exec({ "env", "NVME_QTEST_QEMU=" .. qemu, "NVME_QTEST_MACHINE=" .. machine, built.out.path })
 	if res.stdout and #res.stdout > 0 then io.write(res.stdout) end
+
+	-- QEMU is spawned by the test program with stderr = .inherit, so its own
+	-- output (sanitizers included) is on res.stderr — the only place it writes.
+	---@type InstrumentCase?
+	local entry = nil
+	if instrument.enabled() then
+		local findings = instrument.scan(res.stderr)
+		-- A non-zero exit is the program's verdict; only a non-leak finding makes
+		-- it a sanitizer crash. UBSAN is recover-mode, so a finding in a passing
+		-- run stays "pass" (the runner still reports it and exits non-zero).
+		local status = "pass"
+		if res.code ~= 0 then
+			status = "fail"
+			for _, finding in ipairs(findings) do
+				if finding.tool ~= "leak" then status = "sanitizer-crash"; break end
+			end
+		end
+		entry = instrument.record({
+			label = with.suite .. ":" .. (with.case or with.name),
+			status = status,
+			qemu_text = res.stderr,
+			guest_stdout = res.stdout,
+			findings = findings,
+		})
+	end
+
 	if res.code ~= 0 then
-		return { err = ("qtest program failed (exit %d)\nstderr:\n%s"):format(res.code, res.stderr or "") }
+		local msg = ("qtest program failed (exit %d)\nstderr:\n%s"):format(res.code, res.stderr or "")
+		if entry ~= nil and #entry.findings > 0 then
+			local lines = { "", "sanitizer findings:" }
+			for _, finding in ipairs(entry.findings) do
+				lines[#lines + 1] = ("  %s: %s"):format(finding.tool, finding.first_line)
+			end
+			lines[#lines + 1] = "log: " .. (entry.log or "(not written)")
+			msg = msg .. "\n" .. table.concat(lines, "\n")
+		end
+		return { err = msg }
 	end
 	return { changed = true, out = { code = res.code } }
 end
