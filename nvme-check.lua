@@ -19,6 +19,8 @@
 -- Usage:
 --   ./nvme-check.lua [--help]
 --   ./nvme-check.lua [suite...] [-c file] [-w expr] [-l]
+--   ./nvme-check.lua [suite...] [-c file] [-w expr] \
+--       --instrument asan,ubsan,gcov --artifacts dir
 --   ./nvme-check.lua gc [--retain-days N] [--dry-run]
 --
 --   suite               one or more suites (default: all of tests/*)
@@ -26,6 +28,11 @@
 --                       env: NVME_CONFIG; see config.user.sample.lua)
 --   -w, --where expr    boolean tag expression, pytest -m style
 --   -l, --list          list the selected test-cases, run nothing
+--   --instrument SPEC   check an instrumented QEMU build (comma list of
+--                       asan, ubsan, gcov); the binary is probed, never
+--                       built
+--   --artifacts DIR     artifacts root for an instrumented run (required
+--                       with --instrument); see USAGE
 --   -h, --help          this text
 --
 --   gc                  delete cached VM state not used recently (a command,
@@ -44,9 +51,21 @@
 -- Apply -c/--config before any configuration is read. Package users share
 -- this canonical module, and arch QEMU paths are resolved lazily.
 local config = require("pkgs/nvmecheck/config")
+local instrument = require("pkgs/nvmecheck/instrument")
+local instrument_report = require("pkgs/nvmecheck/instrument_report")
+
+-- die(msg) — a usage/refusal error: one actionable line on stderr, exit 1.
+-- Not for test failures (those go through the summary) or a bad tag
+-- expression (that stays exit 2, see below).
+---@param msg string
+local function die(msg)
+	io.stderr:write("nvme-check: " .. msg .. "\n")
+	os.exit(1)
+end
 
 local USAGE = [=[
 usage: nvme-check.lua [SUITE...] [-c FILE] [-w EXPR] [-l]
+       nvme-check.lua [SUITE...] --instrument SPEC --artifacts DIR
        nvme-check.lua gc [--retain-days N] [--dry-run]
        nvme-check.lua --help
 
@@ -77,6 +96,41 @@ usage: nvme-check.lua [SUITE...] [-c FILE] [-w EXPR] [-l]
   -l, --list        print the selected test-cases and tags; run nothing
   -h, --help        this text
 
+  Instrumentation (--instrument) checks a QEMU build you already built: it
+  asserts the binary carries the requested instrumentation, runs the selection
+  unchanged, collects QEMU's own stderr, and writes a report. It never builds
+  QEMU; the binary comes from the config (-c).
+
+  --instrument SPEC what the configured QEMU binary must carry: a
+                    comma-separated list of asan, ubsan, gcov. The binary is
+                    probed (symbol scan, plus `--version`) and the run is
+                    refused, naming the binary and the capability it lacks,
+                    when one is missing. There is no silent fallback and no
+                    silent "no data".
+  --artifacts DIR   where this run writes its artifacts: report.md, one log
+                    per test-case (with the raw QEMU output), selection.txt
+                    and, for gcov, coverage.json. Required with --instrument.
+                    DIR must be new, or an instrumentation root nvme-check
+                    wrote before (marked with .nvme-check-instrument-root):
+                    a marked root is emptied before the run, any other
+                    directory — and a plain file — is refused.
+
+  A sanitizer finding never aborts the suite: QEMU's stderr is collected and
+  scanned, findings are logged and reported, the remaining test-cases still
+  run, and the process exits 1 at the end, after report.md is written. Leak
+  output is informational and never fails a run.
+
+  ASAN_OPTIONS and UBSAN_OPTIONS are read from the environment (the harness
+  spawns QEMU, so these are the values in force); ASAN_OPTIONS=detect_leaks=0
+  is the recommended value. UBSAN is recover-mode: it reports and keeps going.
+
+  Examples:
+    ASAN_OPTIONS=detect_leaks=0 ./nvme-check.lua -c config.qemu.asan.lua \
+        --instrument asan,ubsan --artifacts logs/instrumented/asan \
+        nvme14m -w 'arch=amd64'
+    ./nvme-check.lua -c config.qemu.gcov.lua --instrument gcov \
+        --artifacts logs/instrumented/gcov nvme14m -w 'arch=amd64'
+
   gc deletes cached VM state images that have not been used for N days
   (default 7). A state is regenerated on the next run that needs it, so a
   deletion costs one slow boot, never correctness. Requires that no VM is
@@ -84,11 +138,24 @@ usage: nvme-check.lua [SUITE...] [-c FILE] [-w EXPR] [-l]
 
   documentation: https://jwdevantier.github.io/nvme-check/
                  see "Selecting tests" in the user guide for -w syntax
+
+  Exit status: 0 when every selected test-case passed; 1 on a failed
+  test-case, a sanitizer finding, a refused instrumentation request, or a
+  usage error; 2 on a malformed -w expression.
 ]=]
 
 -- `gc` is a command, not a selector, and it needs neither a config file nor
 -- any suite. Handle it first so a suite can never be mistaken for it.
 if arg[1] == "gc" then
+	-- gc deletes cached VM state and never starts QEMU, so there is nothing to
+	-- instrument and no artifacts root to own. This block runs before
+	-- parse_args, so reject the flag here rather than as "unknown flag".
+	for _, a in ipairs(arg) do
+		if a == "--instrument" or a:match("^%-%-instrument=") then
+			die("gc and --instrument do not combine: gc never runs QEMU "
+				.. "(drop --instrument/--artifacts)")
+		end
+	end
 	local retain_days, dry_run = 7, false
 	local i = 2
 	while i <= #arg do
@@ -123,13 +190,16 @@ end
 -- --- tiny arg parser ------------------------------------------------------
 
 ---@param argv string[]
----@return { suites: string[], test_names: string[], test_reqs: { suite: string, name: string }[], sel: Selection, config_path: string? }
+---@return { suites: string[], test_names: string[], test_reqs: { suite: string, name: string }[], positional: string[], sel: Selection, config_path: string?, instrument: string?, artifacts: string? }
 local function parse_args(argv)
 	local sel = {} ---@type Selection
 	local suites = {}
 	local test_names = {}   -- test names folded into the where expression
 	local test_reqs = {}    -- {suite, name} pairs, for typo validation
+	local positional = {}   -- the raw selectors, verbatim, in command-line order
 	local config_path = nil
+	local instrument_spec = nil
+	local artifacts = nil
 	local i = 1
 	while i <= #argv do
 		local a = argv[i]
@@ -151,10 +221,15 @@ local function parse_args(argv)
 				sel.where = value()
 			elseif flag == "-c" or flag == "--config" then
 				config_path = value()
+			elseif flag == "--instrument" then
+				instrument_spec = value()
+			elseif flag == "--artifacts" then
+				artifacts = value()
 			else
 				error(("unknown flag: %s\n%s"):format(a, USAGE), 0)
 			end
 		else
+			positional[#positional + 1] = a
 			-- positional: suite, or suite:test (the name becomes a where
 			-- filter, so it may be a base name or one concrete test-case label;
 			-- the pair is validated after suites are loaded)
@@ -169,7 +244,9 @@ local function parse_args(argv)
 		end
 		i = i + 1
 	end
-	return { suites = suites, test_names = test_names, test_reqs = test_reqs, sel = sel, config_path = config_path }
+	return { suites = suites, test_names = test_names, test_reqs = test_reqs,
+		positional = positional, sel = sel, config_path = config_path,
+		instrument = instrument_spec, artifacts = artifacts }
 end
 
 -- --- suite discovery --------------------------------------------------------
@@ -192,6 +269,29 @@ end
 -- --- main -------------------------------------------------------------------
 
 local parsed = parse_args(arg)
+
+-- --- instrumentation flags --------------------------------------------------
+-- Validate the flag combinations before anything is read, wiped or probed: a
+-- typo must never cost a previous run's artifacts.
+local instrument_spec ---@type table<string, boolean>|nil
+if parsed.instrument ~= nil and parsed.artifacts == nil then
+	die("--instrument requires --artifacts DIR (where the run writes its report"
+		.. " and per-case logs)")
+end
+if parsed.artifacts ~= nil and parsed.instrument == nil then
+	die("--artifacts is only meaningful with --instrument SPEC (nothing else"
+		.. " writes artifacts)")
+end
+if parsed.instrument ~= nil then
+	if parsed.sel.list then
+		die("--instrument cannot be combined with --list: a listing runs"
+			.. " nothing to instrument")
+	end
+	local ok, spec_or_err = pcall(instrument.parse, parsed.instrument)
+	if not ok then die(tostring(spec_or_err)) end
+	instrument_spec = spec_or_err
+end
+
 if parsed.config_path then config.set_path(parsed.config_path) end
 
 -- positional suite and suite:test args are implicit selection tags: fold them
@@ -345,6 +445,25 @@ end
 -- configured?" check before selection. Each driver reports a missing QEMU
 -- binary itself, when it interprets the parameter it cares about.
 
+-- Instrumentation: prepare the artifacts root and open the run record only now
+-- that the selection succeeded and every flag combination was validated. The
+-- capability probe happens inside the drivers, the only place that knows which
+-- QEMU binary an arch resolves to (it is a config concern, not a runner one).
+local artifacts_dir = nil ---@type string?
+if instrument_spec ~= nil then
+	artifacts_dir = instrument.prepare_artifacts(parsed.artifacts)
+	local labels = {}
+	for _, c in ipairs(selected) do labels[#labels + 1] = c.suite .. ":" .. c.label end
+	instrument.begin_run({
+		artifacts_abs = artifacts_dir,
+		spec = instrument_spec,
+		where_expr = parsed.sel.where,
+		selectors = parsed.positional,
+		selection = labels,
+	})
+	print(("\ninstrument: %s -> %s"):format(parsed.instrument, artifacts_dir))
+end
+
 local failures = {}
 for _, c in ipairs(selected) do
 	local label = c.suite .. ":" .. c.label
@@ -364,6 +483,24 @@ for _, c in ipairs(selected) do
 	-- NB: not `ok and res.err or tostring(res)` — a nil res.err must stay nil
 	local err
 	if ok then err = res and res.err else err = tostring(res) end
+
+	-- Drivers record their own case (with the QEMU output they captured). When
+	-- one returned without recording — it failed before it could — the runner
+	-- records what it knows, so the report's case table always matches what ran.
+	if instrument_spec ~= nil then
+		local recorded = false
+		for _, rec in ipairs(instrument.state().cases) do
+			if rec.label == label then recorded = true; break end
+		end
+		if not recorded then
+			instrument.record({
+				label = label,
+				status = err == nil and "pass" or "fail",
+				err = err,
+			})
+		end
+	end
+
 	if err == nil then
 		print(("  PASS %s"):format(label))
 	else
@@ -379,5 +516,43 @@ if #failures > 0 then
 	for _, f in ipairs(failures) do
 		print(("  FAIL %s: %s"):format(f.name, f.err))
 	end
+end
+
+-- Instrumentation results: one line per finding (the per-case log holds the
+-- full output), then coverage (once, after every QEMU instance is gone so the
+-- counters are complete), then the report. A finding never aborted anything;
+-- the exit code is decided here, after report.md exists.
+local sanitizer_failures, report_path = 0, nil
+if instrument_spec ~= nil then
+	local state = instrument.state()
+	if #state.findings > 0 then
+		print("\nsanitizer findings:")
+		for _, finding in ipairs(state.findings) do
+			if finding.tool ~= "leak" then sanitizer_failures = sanitizer_failures + 1 end
+			local log = nil
+			for _, case in ipairs(state.cases) do
+				if case.label == finding.case then log = case.log end
+			end
+			print(("  %s %s: %s%s"):format(finding.tool, finding.case or "?",
+				finding.first_line, log and (" [" .. log .. "]") or ""))
+		end
+	end
+	if instrument_spec.gcov then
+		local coverage = instrument.coverage()
+		print(("instrument: coverage %s%s"):format(
+			instrument.coverage_text(coverage),
+			coverage.err == nil and coverage.json_path ~= nil
+				and (" -> " .. coverage.json_path) or ""))
+	end
+	report_path = instrument_report.write()
+	print(("instrument: report %s"):format(report_path))
+end
+
+if #failures > 0 then
 	error("nvme-check: failures", 0)
+end
+if sanitizer_failures > 0 then
+	io.stderr:write(("nvme-check: %d sanitizer finding(s); see %s\n")
+		:format(sanitizer_failures, report_path))
+	os.exit(1)
 end
