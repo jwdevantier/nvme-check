@@ -8,6 +8,7 @@
 - [Configuration](configuration.md)
 - [Pre-flight check](pre-flight.md)
 - [User guide](user-guide.md)
+- [Instrumentation](instrumentation.md)
 - [Architecture](architecture.md)
 - [Writing tests](writing-tests.md)
 - [Test drivers](drivers.md)

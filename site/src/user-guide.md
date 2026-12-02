@@ -117,6 +117,9 @@ selection is covered in [Selecting test-cases](#selecting-test-cases).
 - `-w`, `--where EXPR` — boolean tag expression, described above.
 - `-l`, `--list` — print one line per selected test-case
   (`suite:name[params]` and its tags); run nothing.
+- `--instrument SPEC` / `--artifacts DIR` — run the selection against an
+  instrumented QEMU build (ASAN/UBSAN, gcov) and write a report; see
+  [Instrumentation](instrumentation.md).
 - `gc` — reclaim cached VM state; see
   [Reclaiming cached VM state](#reclaiming-cached-vm-state-gc).
 - `-h`, `--help` — usage text.
@@ -153,6 +156,9 @@ machine types and VM parameter values you no longer run. See
 ## Exit codes
 
 - `0` — everything selected passed (or `--list` / `gc` succeeded).
-- `1` — a test failed, or a usage error (unknown suite, unknown test, unknown
-  flag, missing flag value).
+- `1` — a test failed, a usage error (unknown suite, unknown test, unknown
+  flag, missing flag value), or a sanitizer finding in an
+  [instrumented run](instrumentation.md). A finding never stops the run: every
+  selected test-case still executes and the report is written before the
+  process exits `1`.
 - `2` — malformed `--where` expression.
