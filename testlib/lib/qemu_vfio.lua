@@ -71,6 +71,7 @@
 local archlib = require("./arch")
 local guestlib = require("./guest")
 local nvmelib = require("./nvme")
+local instrument = require("./instrument")
 
 local M = {}
 
@@ -343,6 +344,14 @@ function M.run(with)
   local result = { bdfs = {}, devices = {} } ---@type QemuVfioResult
 
   local ok, err = pcall(function()
+    -- Instrumentation is opt-in and probed before the VM exists: a binary
+    -- without a requested capability refuses this case (and therefore the
+    -- run) instead of silently producing no data.
+    if instrument.enabled() then
+      local probe = instrument.require_capabilities(archlib.get(arch).qemu_bin, arch)
+      instrument.qemu_record(arch, probe)
+    end
+
     local planned = nil
     local cold_words = {}
     if type(with[dev]) ~= "function" then
@@ -372,6 +381,38 @@ function M.run(with)
       ("test '%s' failed (exit %d)\nstdout:\n%s\nstderr:\n%s")
       :format(with.name or program, r.code, r.stdout or "", r.stderr or ""))
   end)
+
+  -- QEMU's own stderr is the only place sanitizers write, and ctx.down()
+  -- deletes the run dir that holds it: read it now, on both the success and
+  -- the failure path (a VM dying from an ASAN abort is exactly the case whose
+  -- log matters). The guest may still be running, so its last few lines are
+  -- not ours — accept that.
+  local qemu_text = nil
+  if instrument.enabled() and ctx and ctx.vm then
+    qemu_text = makac.fs.read_file(ctx.vm.qemu_stderr) -- nil when unreadable
+  end
+
+  -- Record the case with the QEMU output captured above: the scan decides
+  -- whether a failure was a sanitizer crash, and the runner reports findings
+  -- without ever aborting the suite.
+  if instrument.enabled() then
+    local findings = instrument.scan(qemu_text)
+    local status = ok and "pass" or "fail"
+    if not ok then
+      for _, finding in ipairs(findings) do
+        if finding.tool ~= "leak" then status = "sanitizer-crash"; break end
+      end
+    end
+    instrument.record({
+      label = with.suite .. ":" .. (with.case or with.name),
+      status = status,
+      qemu_text = qemu_text,
+      guest_stdout = result.stdout,
+      guest_stderr = result.stderr,
+      err = (not ok) and tostring(err) or nil,
+      findings = findings,
+    })
+  end
 
   -- post_test is a finally, and the VM always goes down
   if with.post_test and ctx then pcall(with.post_test, ctx, with, result) end
