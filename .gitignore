@@ -3,7 +3,9 @@ zig-out/
 zig-pkg/
 .makac/
 logs/
-config.user.lua
+# Local per-machine configs (config.user.lua, config.qemu.lua, config.rust.lua, ...).
+# config.user.sample.lua also matches but is already tracked, so git keeps tracking it.
+/config.*.lua
 site/book/
 .luarc.json
 
