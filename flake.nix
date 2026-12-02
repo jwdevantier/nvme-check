@@ -32,10 +32,13 @@
             zig
             zls           # Zig language server: editor go-to-definition/hover
 
-            gcc
+            gcc           # also supplies the `gcov` that matches QEMU's compiler
             gnumake
 
             gdb
+
+            binutils      # nm/readelf: the instrumentation capability probe
+            gcovr         # reads .gcda/.gcno and emits coverage JSON/txt
 
             cdrkit        # genisoimage
             qemu-utils    # qemu-img
