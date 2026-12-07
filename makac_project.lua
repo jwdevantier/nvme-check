@@ -14,7 +14,7 @@ return {
       fetcher = "fetchgit",
       with = {
         url = "https://github.com/jwdevantier/makac.qemu",
-        rev = "a22ea0adb0e2cf4e22669a85c3f718ddee792567",
+        rev = "bd38f4e9ed61f4fc8fb8f1117bbf8bf7f3c6d261",
       },
     },
     nvmecheck = {
