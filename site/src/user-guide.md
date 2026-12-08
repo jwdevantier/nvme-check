@@ -32,6 +32,12 @@ to run without them.
 
 # show what would run, without running it
 ./nvme-check.lua --list -w 'arch=s390x'
+
+# suites from somewhere other than tests/: a directory whose immediate
+# subdirectories are suites (DIR/<name>/workflow.lua); the suite's programs
+# build from that directory. A named suite is looked up there as well as in
+# tests/; with no suite named, only the --testsdir suites run.
+./nvme-check.lua --testsdir ~/scratch/my-suite -w 'arch=amd64'
 ```
 
 A workflow is a declaration, not a script: it is run through the runner, never

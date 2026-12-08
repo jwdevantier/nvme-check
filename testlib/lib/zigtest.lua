@@ -26,6 +26,21 @@ local function shquote(s)
 	return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
 end
 
+---@param repo string absolute path of the build root
+---@param path string absolute path
+---@return string `path` expressed relative to `repo` (../ as needed)
+local function relative_to(repo, path)
+	local rparts, pparts = {}, {}
+	for c in repo:gmatch("[^/]+") do rparts[#rparts + 1] = c end
+	for c in path:gmatch("[^/]+") do pparts[#pparts + 1] = c end
+	local i = 1
+	while rparts[i] ~= nil and rparts[i] == pparts[i] do i = i + 1 end
+	local out = {}
+	for _ = i, #rparts do out[#out + 1] = ".." end
+	for j = i, #pparts do out[#out + 1] = pparts[j] end
+	return table.concat(out, "/")
+end
+
 -- build(with) -> { changed?, err?, out = { path, name } }
 -- with = { arch, program, name?, host?, libvfn_src? }   (libvfn_src overrides the pinned zon dep)
 --   host=true builds for the host (no -Dtarget/-Dstatic); the default
@@ -38,9 +53,15 @@ function M.build(with)
 	local program = assert(with.program, "nvmecheck:build: 'program' is required")
 	assert(ZIG_TARGET[arch], "nvmecheck:build: unknown arch '" .. tostring(arch) .. "'")
 
-	local name = sanitize(with.name or program)
 	local triple = ZIG_TARGET[arch]
 	local repo = tostring(makac.fs.cwd():path())
+	-- zig build runs in the repo and build.zig's b.path() refuses absolute
+	-- paths, so a program outside the tree (a suite named by its directory)
+	-- is passed relative to the build root.
+	if program:sub(1, 1) == "/" then
+		program = relative_to(repo, program)
+	end
+	local name = sanitize(with.name or program)
 	local prefix = "/tmp/nvmecheck-build-" .. arch .. (with.host and "-host-" or "-") .. name
 
 	local argv = {

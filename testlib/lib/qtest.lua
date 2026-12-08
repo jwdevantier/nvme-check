@@ -49,7 +49,7 @@ function M.run(with)
 	local built = zigtest.build({
 		arch = arch, -- selection row only; binary target is the host
 		host = true,
-		program = ("tests/%s/%s"):format(with.suite, program),
+		program = (with.suite_dir or ("tests/%s"):format(with.suite)) .. "/" .. program,
 		name = with.name,
 	})
 	if built.err then return { err = built.err } end

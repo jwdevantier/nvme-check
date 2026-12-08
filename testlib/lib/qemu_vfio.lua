@@ -231,7 +231,7 @@ end
 ---@return table
 local function run_program(ctx, arch, suite, with, devices)
   local bdfs = bdfs_of(devices)
-  local program = ("tests/%s/%s"):format(suite, with.program)
+  local program = (with.suite_dir or ("tests/%s"):format(with.suite)) .. "/" .. with.program
   local name = with.name or "test"
 
   local built = step {

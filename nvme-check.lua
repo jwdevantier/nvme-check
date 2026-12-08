@@ -19,6 +19,7 @@
 -- Usage:
 --   ./nvme-check.lua [--help]
 --   ./nvme-check.lua [suite...] [-c file] [-w expr] [-l]
+--   ./nvme-check.lua --testsdir DIR [suite...] [-w expr]     suites outside tests/
 --   ./nvme-check.lua [suite...] [-c file] [-w expr] \
 --       --instrument asan,ubsan,gcov --artifacts dir
 --   ./nvme-check.lua gc [--retain-days N] [--dry-run]
@@ -65,11 +66,12 @@ end
 
 local USAGE = [=[
 usage: nvme-check.lua [SUITE...] [-c FILE] [-w EXPR] [-l]
+       nvme-check.lua --testsdir DIR [SUITE...] [-w EXPR] [-l]
        nvme-check.lua [SUITE...] --instrument SPEC --artifacts DIR
        nvme-check.lua gc [--retain-days N] [--dry-run]
        nvme-check.lua --help
 
-  A suite is a directory under tests/. A selector names a suite
+  A suite is a directory under tests/ (or under a --testsdir root). A selector names a suite
   (`nvme14m`), one test in it (`tp4176:aer`, all of its test-cases) or one
   exact test-case (`tp4176:aer[arch=s390x]`, quote it — `[` and `]` are
   shell globs). Several selectors may be given; the default is every suite.
@@ -94,6 +96,12 @@ usage: nvme-check.lua [SUITE...] [-c FILE] [-w EXPR] [-l]
                     env: NVME_CONFIG; see config.user.sample.lua)
   -w, --where EXPR  tag expression, pytest -m style (see Query above)
   -l, --list        print the selected test-cases and tags; run nothing
+  --testsdir DIR     a directory holding suites (DIR/<name>/workflow.lua) in
+                    place of tests/; repeatable. Relative to the cwd. A SUITE
+                    named on the command line is looked up there as well as in
+                    tests/; with no SUITE, only the --testsdir suites run. The
+                    suite's programs build from that directory (its common.zig,
+                    if any, is the program's "common")
   -h, --help        this text
 
   Instrumentation (--instrument) checks a QEMU build you already built: it
@@ -200,6 +208,7 @@ local function parse_args(argv)
 	local config_path = nil
 	local instrument_spec = nil
 	local artifacts = nil
+	local testdirs = {}   -- --testsdir roots, in command-line order
 	local i = 1
 	while i <= #argv do
 		local a = argv[i]
@@ -225,6 +234,8 @@ local function parse_args(argv)
 				instrument_spec = value()
 			elseif flag == "--artifacts" then
 				artifacts = value()
+			elseif flag == "--testsdir" then
+				testdirs[#testdirs + 1] = value()
 			else
 				error(("unknown flag: %s\n%s"):format(a, USAGE), 0)
 			end
@@ -246,23 +257,52 @@ local function parse_args(argv)
 	end
 	return { suites = suites, test_names = test_names, test_reqs = test_reqs,
 		positional = positional, sel = sel, config_path = config_path,
+		testdirs = testdirs,
 		instrument = instrument_spec, artifacts = artifacts }
 end
 
 -- --- suite discovery --------------------------------------------------------
 
----@return string[]
-local function discover_suites()
-	local tests_dir = SCRIPT_DIR .. "/tests"
-	local entries, err = makac.fs.listdir(tests_dir)
-	assert(entries, ("cannot read %s: %s"):format(tests_dir, tostring(err)))
-	local suites = {}
+-- suites_under(root) -> { name = dir }: every directory directly under
+-- `root` that holds a workflow.lua, keyed by directory name.
+---@param root string absolute directory
+---@return table<string, string>
+local function suites_under(root)
+	local entries, err = makac.fs.listdir(root)
+	assert(entries, ("cannot read %s: %s"):format(root, tostring(err)))
+	local found = {}
 	for _, e in ipairs(entries) do
-		if e.is_dir and makac.fs.stat(tests_dir .. "/" .. e.name .. "/workflow.lua") then
-			suites[#suites + 1] = e.name
+		local dir = root .. "/" .. e.name
+		if e.is_dir and makac.fs.stat(dir .. "/workflow.lua") then
+			found[e.name] = dir
 		end
 	end
-	table.sort(suites)
+	return found
+end
+
+-- absolute(path): --testsdir values are relative to the cwd, not the script.
+---@param path string
+---@return string
+local function absolute(path)
+	if path:sub(1, 1) == "/" then return path end
+	return tostring(makac.fs.cwd():path()) .. "/" .. path
+end
+
+-- discover_suites(extra_roots) -> { name = dir }: the in-tree suites under
+-- tests/ (the default root) plus every --testsdir root's. A name occurring twice is an error: the
+-- positional grammar addresses suites by name alone.
+---@param extra_roots string[]
+---@return table<string, string>
+local function discover_suites(extra_roots)
+	local suites = suites_under(SCRIPT_DIR .. "/tests")
+	for _, root in ipairs(extra_roots) do
+		for name, dir in pairs(suites_under(absolute(root))) do
+			assert(suites[name] == nil,
+				("suite name '%s' occurs twice (%s and %s): rename one")
+					:format(name, suites[name], dir))
+			suites[name] = dir
+		end
+	end
 	return suites
 end
 
@@ -332,21 +372,36 @@ if parsed.sel.where then
 		os.exit(2)
 	end
 end
-local available = discover_suites()
-local known = {}
-for _, suite in ipairs(available) do known[suite] = true end
+local available = discover_suites(parsed.testdirs)
 
 -- collection is global: every suite is loaded, so `--list` always reports the
 -- complete concrete universe and "skipped" counts exactly the test-cases the
 -- tag expression rejected — including the test-cases a positional suite/test
 -- filter left out. An unknown suite is still a hard error.
+local names = {}
+for name in pairs(available) do names[#names + 1] = name end
+table.sort(names)
 for _, suite in ipairs(parsed.suites) do
-	if not known[suite] then
+	if not available[suite] then
 		error(("unknown suite '%s' (available: %s)")
-			:format(suite, table.concat(available, ", ")), 0)
+			:format(suite, table.concat(names, ", ")), 0)
 	end
 end
-local suites = available
+-- No positional name: every suite of the roots given, or of tests/ when none.
+local suites = parsed.suites
+if #suites == 0 then
+	if #parsed.testdirs > 0 then
+		suites = {}
+		for name in pairs(available) do
+			-- only the --testsdir roots' suites, not tests/'s
+			local in_tree = available[name] == SCRIPT_DIR .. "/tests/" .. name
+			if not in_tree then suites[#suites + 1] = name end
+		end
+		table.sort(suites)
+	else
+		suites = names
+	end
+end
 
 -- --- loading suite declarations --------------------------------------------
 
@@ -356,8 +411,8 @@ local suites = available
 -- driver).
 ---@param suite string
 ---@return TestDef[]
-local function load_suite(suite)
-	local path = SCRIPT_DIR .. "/tests/" .. suite .. "/workflow.lua"
+local function load_suite(suite, dir)
+	local path = dir .. "/workflow.lua"
 	local def = dofile(path)
 	assert(type(def) == "table" and type(def.tests) == "table",
 		("%s must return { uses?, tests = {...} }"):format(path))
@@ -373,7 +428,7 @@ local function load_suite(suite)
 			name = t.name,
 			uses = t.uses or def.uses,
 			suite = suite,
-			tags = t.tags,
+			dir = dir,
 			params = t.params,
 			with = t.with or {},
 		}
@@ -384,7 +439,7 @@ end
 local all_tests = {} ---@type TestDef[]
 local load_failed = {}
 for _, suite in ipairs(suites) do
-	local ok, res = pcall(load_suite, suite)
+	local ok, res = pcall(load_suite, suite, available[suite])
 	if ok then
 		for _, t in ipairs(res) do all_tests[#all_tests + 1] = t end
 	else
@@ -476,6 +531,7 @@ for _, c in ipairs(selected) do
 	for k, v in pairs(c.params) do cparams[k] = v end
 	with.params = cparams
 	with.suite = c.suite
+	with.suite_dir = c.dir
 	with.name = c.name
 	with.case = c.label
 

@@ -99,6 +99,7 @@ local function mkcase(test, params)
     tags = tags,
     uses = test.uses,
     suite = test.suite,
+    dir = test.dir,
     with = test.with,
   }
 end
